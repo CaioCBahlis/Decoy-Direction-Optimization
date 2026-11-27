@@ -152,8 +152,7 @@ def apply_ddo_from_params(
             f"layer_end ({layer_end}) must exceed layer_start ({layer_start})"
         )
 
-    # Both loads of this checkpoint must land in the same place, or the CPU
-    # fallback below can never complete a run.
+    # Training needs the whole model on one device.
     device_map = {"": 0} if torch.cuda.is_available() else "cpu"
 
     adapter = ModelAdapter.from_pretrained(
@@ -176,12 +175,8 @@ def apply_ddo_from_params(
     )
     r_by_layer = [dirs[i].to(adapter.device) for i in range(adapter.n_layers)]
 
-    nn_model = LanguageModel(
-        model_path, device_map=device_map, torch_dtype=torch.bfloat16,
-        trust_remote_code=trust_remote_code,
-    )
-    nn_model.dispatch_model()
-    nn_model.requires_grad_(False)
+    # Wraps the adapter's model; passing the path would load a second copy.
+    nn_model = LanguageModel(adapter.model, tokenizer=adapter.tokenizer)
 
     anchor_refusal, anchor_compliance = adapter.anchor_toks()
 
