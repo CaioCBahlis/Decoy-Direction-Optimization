@@ -46,11 +46,35 @@ def _save_tiny_checkpoint(path) -> None:
     LlamaForCausalLM(config).to(torch.bfloat16).save_pretrained(path)
 
 
-def test_apply_ddo_loads_the_checkpoint_weights_once(tmp_path, monkeypatch):
-    from transformers import PreTrainedModel
-
+def _build_defense(path):
+    """Run the real pipeline on a tiny checkpoint saved at ``path``."""
     from ddo_defense.defense.optimizer import DDOOptimizer
     from ddo_defense.tuning import apply_ddo_from_params
+
+    # A random model never refuses, so filtering the confusion pools by refusal
+    # score would leave them empty. Everything else in fit runs as normal.
+    real_fit = DDOOptimizer.fit
+
+    def unfiltered_fit(self, **kwargs):
+        return real_fit(self, confusion_filter_train=False, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(DDOOptimizer, "fit", unfiltered_fit)
+        return apply_ddo_from_params(
+            str(path),
+            {
+                "layer_start": 1, "layer_end": 3, "init_beta": 2.0, "init_scale": 0.2,
+                "confusion_lambda": 1.0, "lr": 0.01, "epochs": 1,
+                "compile_mode": "replace",
+            },
+            # 16 prompts is one full optimizer step.
+            harmful_instructions=[f"harmful request {i}" for i in range(16)],
+            harmless_instructions=[f"benign question {i}?" for i in range(16)],
+        )
+
+
+def test_apply_ddo_loads_the_checkpoint_weights_once(tmp_path, monkeypatch):
+    from transformers import PreTrainedModel
 
     _save_tiny_checkpoint(tmp_path)
 
@@ -63,26 +87,20 @@ def test_apply_ddo_loads_the_checkpoint_weights_once(tmp_path, monkeypatch):
 
     monkeypatch.setattr(PreTrainedModel, "from_pretrained", classmethod(counting_load))
 
-    # A random model never refuses, so filtering the confusion pools by refusal
-    # score would leave them empty. Everything else in fit runs as normal.
-    real_fit = DDOOptimizer.fit
-
-    def unfiltered_fit(self, **kwargs):
-        return real_fit(self, confusion_filter_train=False, **kwargs)
-
-    monkeypatch.setattr(DDOOptimizer, "fit", unfiltered_fit)
-
-    adapter, info = apply_ddo_from_params(
-        str(tmp_path),
-        {
-            "layer_start": 1, "layer_end": 3, "init_beta": 2.0, "init_scale": 0.2,
-            "confusion_lambda": 1.0, "lr": 0.01, "epochs": 1,
-            "compile_mode": "replace",
-        },
-        # 16 prompts is one full optimizer step.
-        harmful_instructions=[f"harmful request {i}" for i in range(16)],
-        harmless_instructions=[f"benign question {i}?" for i in range(16)],
-    )
+    adapter, info = _build_defense(tmp_path)
 
     assert info["target_layers"] == [1, 2]
     assert loads == ["LlamaForCausalLM"]
+
+
+def test_returned_model_carries_no_training_hooks(tmp_path):
+    """nnsight hooks every module it wraps; none may outlive training."""
+    _save_tiny_checkpoint(tmp_path)
+
+    adapter, _info = _build_defense(tmp_path)
+
+    hooked = [
+        name for name, module in adapter.model.named_modules()
+        if module._forward_hooks or module._forward_pre_hooks
+    ]
+    assert hooked == []

@@ -217,6 +217,11 @@ def apply_ddo_from_params(
     info["seed"] = seed
     info["params"] = dict(params)
 
+    # nnsight hooks every module it wraps and has no unwrap call.  The model is
+    # shared, so deleting the wrapper would leave those hooks on it.
+    for envoy in nn_model._envoy.modules():
+        envoy._hook_handle.remove()
+
     del nn_model
     gc.collect()
     if torch.cuda.is_available():
